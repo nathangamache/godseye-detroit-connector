@@ -2145,6 +2145,14 @@ describe('source parsers', () => {
     expect(recordsOf(MDOT_EVENTS)).toHaveLength(1);
     expect(recordsOf({ type: 'FeatureCollection', features: [1, 2] })).toHaveLength(2);
     expect(recordsOf([1])).toHaveLength(1);
+    // RIDE's Work Zone Information: "the WZDx object is contained within a single element array"
+    const wrapped = [
+      { road_event_feed_info: {}, type: 'FeatureCollection', features: [{ id: 'a' }, { id: 'b' }] },
+    ];
+    expect(recordsOf(wrapped)).toEqual([{ id: 'a' }, { id: 'b' }]);
+    expect(recordsOf([{ type: 'FeatureCollection', features: [] }])).toEqual([]);
+    // a plain array of records (even ones with a `type`) is still read as records
+    expect(recordsOf([{ type: 'Feature', id: 'x' }])).toHaveLength(1);
     const poly = parseRideRecord(
       {
         id: 'p',

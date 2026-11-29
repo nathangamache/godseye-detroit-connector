@@ -82,10 +82,24 @@ function geometryLines(g: unknown): LonLat[][] {
   }
 }
 
-/** The records of a RIDE answer: a FeatureCollection, an array, or one wrapped in data/results. */
+/** A WZDx feed object (a FeatureCollection): a container of records, never a record itself. */
+const isCollection = (v: unknown): boolean =>
+  !!v &&
+  typeof v === 'object' &&
+  !Array.isArray(v) &&
+  ((v as Json).type === 'FeatureCollection' || Array.isArray((v as Json).features));
+
+/**
+ * The records of a RIDE answer: a FeatureCollection, an array, or one wrapped in data/results.
+ * RIDE's Work Zone Information dataset says "the WZDx object is contained within a single element
+ * array", so an array whose elements are all FeatureCollections is unwrapped, not read as records.
+ */
 export function recordsOf(j: unknown, depth = 0): unknown[] {
   if (depth > 3 || !j) return [];
-  if (Array.isArray(j)) return j;
+  if (Array.isArray(j)) {
+    if (j.length > 0 && j.every(isCollection)) return j.flatMap((c) => recordsOf(c, depth + 1));
+    return j;
+  }
   if (typeof j !== 'object') return [];
   const o = j as Json;
   for (const k of ['features', 'data', 'results', 'items', 'events', 'records'])
@@ -249,7 +263,10 @@ export function mdotRideSource(o: MdotOptions): ClosureSource {
     async fetch(q: ClosureQuery, signal: AbortSignal): Promise<FetchResult> {
       const wanted: Array<['work_zones' | 'events', string, Kind]> = [];
       if (q.include.has('work_zone')) wanted.push(['work_zones', o.workZonesDataset, 'work_zone']);
-      if (q.include.has('incident')) wanted.push(['events', o.eventsDataset, 'incident']);
+      // RIDE's catalog (2026-11-28) lists no traffic-events dataset: MDOT_RIDE_EVENTS_DATASET=none
+      // skips it, so the source isn't reported as failing on every call.
+      if (q.include.has('incident') && o.eventsDataset !== 'none')
+        wanted.push(['events', o.eventsDataset, 'incident']);
       const abort = new Promise<never>((_, rej) =>
         signal.addEventListener('abort', () => rej(new Error('MDOT RIDE timed out')), {
           once: true,

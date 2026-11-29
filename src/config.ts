@@ -358,6 +358,7 @@ const schema = z.object({
     .string()
     .regex(/^[A-Za-z0-9_-]{1,80}$/)
     .default('work_zone_information'),
+  /** `none` skips the events dataset: RIDE's catalog (seen 2026-11-28) lists none. */
   MDOT_RIDE_EVENTS_DATASET: z
     .string()
     .regex(/^[A-Za-z0-9_-]{1,80}$/)
