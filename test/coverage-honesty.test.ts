@@ -351,6 +351,62 @@ describe('rail radio: which situation applies', () => {
       await h.close();
     }
   });
+
+  it('low-confidence transcripts are counted as a guess, never hidden', async () => {
+    const h = await harness({
+      feeds: () => ({
+        generated_at: iso(0),
+        feeds: [
+          {
+            feed_id: 'rail-1',
+            name: 'CSX Detroit Sub road',
+            category: 'rail',
+            enabled: true,
+            state: 'up',
+            chunks_last_hour: 4,
+            source: 'sdr:test',
+            receiver: { state: 'online', last_seen_at: iso(1_000) },
+            coverage: { lines: [] },
+          },
+        ],
+        coverage_summary: {
+          rail_radio: 'listening',
+          eot: 'not_configured',
+          public_safety: 'not_configured',
+        },
+      }),
+      rail: (q) => ({
+        ...quietRail(true, 'CSX Detroit Sub road')(q),
+        transcripts: [
+          {
+            chunk_id: 'a',
+            ts: iso(60_000),
+            feed_id: 'rail-1',
+            text_untrusted: 'Thanks for watching',
+            low_confidence: true,
+          },
+          {
+            chunk_id: 'b',
+            ts: iso(90_000),
+            feed_id: 'rail-1',
+            text_untrusted: 'Stand by right here',
+            low_confidence: false,
+          },
+          { chunk_id: 'c', ts: iso(95_000), feed_id: 'rail-1', text_untrusted: 'Copy that' },
+        ],
+      }),
+    });
+    try {
+      const t = await h.run('rail_activity_near', DETROIT);
+      expect(t).toMatch(
+        /3 rail transmission\(s\) \(1 low-confidence: Whisper was unsure, so treat their words as a guess\)/,
+      );
+      expect(t).toContain('Thanks for watching'); // still listed, with its flag
+      expect(t).toContain('"low_confidence":true');
+    } finally {
+      await h.close();
+    }
+  });
 });
 
 describe('scanner incidents and feeds_status', () => {

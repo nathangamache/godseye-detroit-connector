@@ -53,6 +53,9 @@ type Transcript = {
   channel?: string;               // human channel name, e.g. "CN Holly Sub road"
   text_untrusted: string;
   confidence?: number;            // 0..1 ASR confidence
+  // Pulse e1f4a7c9b2d6 and later, when Whisper scored the text: true when its duration-weighted
+  // mean avg_logprob is below WHISPER_LOW_CONFIDENCE_LOGPROB (-1.0): likely mis-heard or made up.
+  low_confidence?: boolean;
   incident_id?: string;
 };
 ```
@@ -107,12 +110,15 @@ else a subdivision area it is on; never by name, never by a fixed distance), the
   subdivision?: string; railroad?: string;
   coverage: {
     covered: boolean;              // false = no monitored channel for this line yet
-    channels: { channel: string; frequency_mhz?: number; railroad?: string; subdivision?: string; kind: "road" | "dispatcher" | "detector" | "eot"; receiver_state?: "not_installed" | "offline" | "online" }[];
+    channels: { channel: string; frequency_mhz?: number; railroad?: string; subdivision?: string; kind: "road" | "dispatcher" | "detector" | "eot"; use?: "road" | "dispatcher" | "yard" | "detector" | "eot" | "unconfirmed"; receiver_state?: "not_installed" | "offline" | "online" }[];
     note?: string;
     // Pulse 888cb0a and later, only when one is non-zero: recordings on the covering channels in
     // the window with no text (queued/transcribing, failed, no speech). Traffic, never quiet.
     recordings_without_text?: { pending: number; error: number; no_speech: number };
   };
+  // `kind` is the coarse class the verdicts use (yard and unconfirmed voice channels count as
+  // "road"); `use` (Pulse e1f4a7c9b2d6 and later) is what is actually known: "unconfirmed" until
+  // the on-air survey labels a railroad voice frequency.
   transcripts: (Transcript & { reason_label?: ReasonLabel })[];   // rail voice traffic, newest first
   detector_readouts: {
     ts: string; detector: string; railroad?: string; subdivision?: string; milepost?: string;

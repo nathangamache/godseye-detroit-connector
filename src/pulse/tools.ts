@@ -80,6 +80,18 @@ async function call(
 
 const count = (v: unknown) => (Array.isArray(v) ? v.length : 0);
 
+/**
+ * ", N low-confidence" for the transcripts Pulse marks low_confidence (Whisper's own score was
+ * low: the words are likely mis-heard or made up). Empty when there are none or Pulse is older.
+ */
+function lowConfidence(v: unknown): string {
+  const n = Array.isArray(v)
+    ? v.filter((t) => Boolean(t) && (t as { low_confidence?: unknown }).low_confidence === true)
+        .length
+    : 0;
+  return n ? ` (${n} low-confidence: Whisper was unsure, so treat their words as a guess)` : '';
+}
+
 /** What rail_activity_near says per kind, and what it adds to Pulse's data. */
 interface Judged {
   summary: string;
@@ -154,7 +166,7 @@ function fromVerdicts(
   });
   const vc = rail.counts;
   const counts =
-    `${vc?.transcripts ?? count(j.transcripts)} rail transmission(s), ` +
+    `${vc?.transcripts ?? count(j.transcripts)} rail transmission(s)${lowConfidence(j.transcripts)}, ` +
     `${vc?.detector_readouts ?? count(j.detector_readouts)} detector readout(s), ` +
     `${vc?.recordings_without_text ?? rec?.total ?? 0} recording(s) without text (not transcribed yet, failed or no speech), ` +
     `${eot.counts?.eot_packets ?? count(j.eot_hot)} EOT/HOT packet(s) in the last ${o.since} min on the channels that cover this point.`;
@@ -222,7 +234,7 @@ function withoutVerdicts(
   const unread = rec
     ? `, ${rec.total} recording(s) without text (${rec.pending} not transcribed yet, ${rec.error} failed, ${rec.no_speech} no speech)`
     : '';
-  const counts = `${count(j.transcripts)} rail transmission(s), ${count(j.detector_readouts)} detector readout(s)${unread}, ${eotCount} in the last ${since} min.`;
+  const counts = `${count(j.transcripts)} rail transmission(s)${lowConfidence(j.transcripts)}, ${count(j.detector_readouts)} detector readout(s)${unread}, ${eotCount} in the last ${since} min.`;
   // Never quiet without verdicts, so a note calling channels quiet is withheld.
   const withheld = withholdQuiet(cov, false);
   const old =
