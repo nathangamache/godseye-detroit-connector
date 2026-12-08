@@ -10,7 +10,8 @@
 #   * sees ONLY a throwaway COPY of the clone's working tree: no .git (so it can't plant a
 #     core.fsmonitor, hook or filter that your next `git status` would run on the host), no
 #     .env files or logs, no home directory, no docker socket
-#   * gets ONLY CESIUM_ION_TOKEN (the one build-time browser key), never the rest of gev.env
+#   * gets ONLY the two build-time browser keys, CESIUM_ION_TOKEN and MAPILLARY_CLIENT_TOKEN
+#     (both client-exposed by design), never the rest of gev.env
 #   * installs with --ignore-scripts (no dependency install scripts; esbuild works from its
 #     platform package)
 #   * uses its own network, godseye-build (172.30.76.0/24), which the host firewall rules in
@@ -23,8 +24,8 @@
 # Usage (from anywhere):
 #   scripts/build-gev.sh                         # GEV clone next to this repo
 #   GEV_CLONE=/path/to/gods-eye-view scripts/build-gev.sh
-# CESIUM_ION_TOKEN comes from the environment, or else from deploy/secrets/gev.env (only that
-# one line is read). The script ends by printing a hardened `git status` for the clone, which
+# CESIUM_ION_TOKEN and MAPILLARY_CLIENT_TOKEN come from the environment, or else from
+# deploy/secrets/gev.env (only those two lines are read). The script ends by printing a hardened `git status` for the clone, which
 # should print nothing.
 set -euo pipefail
 umask 077
@@ -78,13 +79,20 @@ check_git_dir() {
 }
 check_git_dir
 
-token="${CESIUM_ION_TOKEN:-}"
-if [ -z "$token" ] && [ -f "$repo/deploy/secrets/gev.env" ]; then
-  token="$(sed -n 's/^CESIUM_ION_TOKEN=//p' "$repo/deploy/secrets/gev.env" | tail -n 1)"
-  token="${token%\"}"
-  token="${token#\"}"
-fi
+# One build-time browser key: from the environment, else its own line in gev.env (unquoted).
+browser_key() {
+  local name="$1" v="${!1:-}"
+  if [ -z "$v" ] && [ -f "$repo/deploy/secrets/gev.env" ]; then
+    v="$(sed -n "s/^$name=//p" "$repo/deploy/secrets/gev.env" | tail -n 1)"
+    v="${v%\"}"
+    v="${v#\"}"
+  fi
+  printf '%s' "$v"
+}
+token="$(browser_key CESIUM_ION_TOKEN)"
+mapillary="$(browser_key MAPILLARY_CLIENT_TOKEN)"
 [ -n "$token" ] || echo "build-gev: note: no CESIUM_ION_TOKEN; the globe builds without Cesium ion imagery" >&2
+[ -n "$mapillary" ] || echo "build-gev: note: no MAPILLARY_CLIENT_TOKEN; the Street Level layer has no Mapillary imagery" >&2
 
 if ! docker network inspect "$network" >/dev/null 2>&1; then
   docker network create --driver bridge --subnet "$subnet" "$network" >/dev/null
@@ -106,7 +114,7 @@ remove_tree() {
 trap 'remove_tree "$staging"' EXIT
 
 # The working tree without .git, previous outputs, caches, logs or .env files (Vite's loadEnv
-# would read every .env* there; the build gets CESIUM_ION_TOKEN and nothing else). tar stores
+# would read every .env* there; the build gets the two browser keys and nothing else). tar stores
 # symlinks as links and never follows them.
 tar -C "$clone" \
   --exclude=./.git --exclude=./dist --exclude=./node_modules \
@@ -120,8 +128,8 @@ cpuset=()
 [ -n "${BUILD_CPUSET:-}" ] && cpuset=(--cpuset-cpus "$BUILD_CPUSET")
 
 echo "build-gev: building a copy of $clone in $image (uid $(id -u), network $network)" >&2
-# The token is passed by name (-e CESIUM_ION_TOKEN) so it never appears in a process list.
-CESIUM_ION_TOKEN="$token" nice -n 19 docker run --rm \
+# The keys are passed by name (-e NAME) so they never appear in a process list.
+CESIUM_ION_TOKEN="$token" MAPILLARY_CLIENT_TOKEN="$mapillary" nice -n 19 docker run --rm \
   --name "godseye-gev-build-$$" \
   --user "$(id -u):$(id -g)" \
   --cap-drop ALL \
@@ -135,6 +143,7 @@ CESIUM_ION_TOKEN="$token" nice -n 19 docker run --rm \
   --dns "${BUILD_DNS:-1.1.1.1}" --dns-search . \
   -e HOME=/tmp \
   -e CESIUM_ION_TOKEN \
+  -e MAPILLARY_CLIENT_TOKEN \
   -e npm_config_cache=/tmp/.npm \
   -e npm_config_ignore_scripts=true \
   -e npm_config_update_notifier=false \
