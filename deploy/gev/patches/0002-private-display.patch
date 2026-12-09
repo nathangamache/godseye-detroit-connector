@@ -1,0 +1,66 @@
+godseye: private display (no title, no ACTIVE STYLE corner, no OSM or street-imagery credits)
+
+Against gods-eye-view 083da40d. Personal, unshared viewing: CC BY-SA (Mapillary,
+KartaView) and ODbL (OpenStreetMap) ask for attribution when the work is shared
+or published, so the on-screen notes are dropped; credit them in anything you
+publish. The Google Maps and Cesium ion logos stay: their terms require them
+on screen. GEV tests that check those credits fail by design with this patch.
+Delete this file to restore upstream display.
+
+diff --git a/src/data/dataCredits.js b/src/data/dataCredits.js
+index c9281fd..b3ed7fe 100644
+--- a/src/data/dataCredits.js
++++ b/src/data/dataCredits.js
+@@ -54,10 +54,8 @@ function updateOsmDisplay(viewer, state) {
+   ]) {
+     if (state[key].visible === visible) continue;
+     state[key].visible = visible;
+-    viewer.creditDisplay[visible ? 'addStaticCredit' : 'removeStaticCredit'](
+-      state[key].credit,
+-    );
+-    viewer.scene?.requestRender?.();
++    // Private build (godseye): the OSM / OpenMapTiles data note is not shown
++    // on screen; the bookkeeping stays so owners still pair up.
+   }
+ }
+ 
+diff --git a/src/layers/streetLevel/credits.js b/src/layers/streetLevel/credits.js
+index 25f584a..e2cc6e1 100644
+--- a/src/layers/streetLevel/credits.js
++++ b/src/layers/streetLevel/credits.js
+@@ -1,5 +1,7 @@
+ import * as Cesium from 'cesium';
+ 
++const PRIVATE_BUILD = true;
++
+ /**
+  * One static Cesium credit per active provider: CC BY-SA imagery needs
+  * visible attribution that goes away with the imagery.
+@@ -9,6 +11,10 @@ export function createCredits() {
+   const shown = new Map();
+ 
+   function show(viewer, def) {
++    // Private build (godseye): street-level imagery credits are not shown on
++    // screen (personal, unshared viewing). Add the provider's credit back
++    // to anything you publish.
++    if (PRIVATE_BUILD) return;
+     if (shown.has(def.id) || !viewer?.creditDisplay) return;
+     try {
+       const credit = new Cesium.Credit(def.credit.html, true);
+diff --git a/src/ui/styles/overlays.css b/src/ui/styles/overlays.css
+index 85aaafa..3cbca32 100644
+--- a/src/ui/styles/overlays.css
++++ b/src/ui/styles/overlays.css
+@@ -434,3 +434,12 @@
+   .frame-rate-readout {
+   margin-top: 6px;
+ }
++
++/* Private build (godseye): no title block or ACTIVE STYLE corner. The FPS
++   readout inside the title bar still toggles with the backtick key. */
++#title-bar h1,
++#title-bar .subtitle,
++#title-bar .title-glow,
++#style-indicator {
++  display: none !important;
++}

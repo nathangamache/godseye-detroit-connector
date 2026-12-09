@@ -124,6 +124,21 @@ tar -C "$clone" \
   --exclude=.env --exclude='.env.*' --exclude='*.log' \
   -cf - . | tar -C "$staging" -xf -
 
+# Our GEV changes live here as patches (deploy/gev/patches/*.patch, in name order) and are
+# applied to this build copy only, so the clone itself stays upstream. A patch that no longer
+# applies (upstream moved) stops the build. GEV_PATCHES=none builds without them, e.g. for a
+# clone that already carries the changes.
+if [ "${GEV_PATCHES:-}" != "none" ]; then
+  for patch in "$repo"/deploy/gev/patches/*.patch; do
+    [ -f "$patch" ] || continue
+    if ! (cd "$staging" && git -c core.hooksPath=/dev/null apply --whitespace=nowarn "$patch"); then
+      echo "build-gev: $(basename "$patch") no longer applies to $clone; refresh it against upstream" >&2
+      exit 1
+    fi
+    echo "build-gev: applied $(basename "$patch")" >&2
+  done
+fi
+
 cpuset=()
 [ -n "${BUILD_CPUSET:-}" ] && cpuset=(--cpuset-cpus "$BUILD_CPUSET")
 

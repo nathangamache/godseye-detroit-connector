@@ -1,0 +1,1126 @@
+godseye: project the open Mapillary photo onto the 3D map (Street Level)
+
+Against gods-eye-view 083da40d. Applied by scripts/build-gev.sh to the build copy only;
+the GEV clone stays upstream. New: src/layers/streetLevel/photoProjection/
+(model.js camera math + tests, shader.js, projector.js). Hooks: viewerHost
+(pose -> show, close -> hide), index.js (lifecycle), app/layers/streetLevel.js
+(wiring and the window.__gevStreetLevelQa handle). The 3D ON/OFF switch sits in
+the photo viewer and is remembered in localStorage.
+
+diff --git a/src/app/layers/streetLevel.js b/src/app/layers/streetLevel.js
+index 268216e..4941228 100644
+--- a/src/app/layers/streetLevel.js
++++ b/src/app/layers/streetLevel.js
+@@ -3,6 +3,8 @@ import { createMapillaryProvider } from '../../layers/streetLevel/providers/mapi
+ import { createGoogleProvider } from '../../layers/streetLevel/providers/google/index.js';
+ import { createKartaViewProvider } from '../../layers/streetLevel/providers/kartaview/index.js';
+ import { createPanoramaxProvider } from '../../layers/streetLevel/providers/panoramax/index.js';
++import * as Cesium from 'cesium';
++import { createPhotoProjector } from '../../layers/streetLevel/photoProjection/projector.js';
+ import * as sprites from '../../data/spriteOrder.js';
+ import * as picking from '../../data/pickRegistry.js';
+ import * as input from '../../data/inputOwnership.js';
+@@ -35,8 +37,20 @@ export function createApplicationStreetLevel({
+   sources = {},
+   providers = defaultProviders(sources),
+ }) {
+-  return createStreetLevelLayer({
++  // Mapillary images carry computed camera poses: their photos can be
++  // projected onto the 3D map. Without a Mapillary source there is nothing to project.
++  const photoProjector = sources.mapillary
++    ? createPhotoProjector({ Cesium, source: sources.mapillary })
++    : null;
++  const layer = createStreetLevelLayer({
+     providers,
+-    services: { sprites, picking, input, scenePick, render },
++    services: { sprites, picking, input, scenePick, render, photoProjector },
+   });
++  // QA handle, like __gevDataLibrary: open a photo as a line click would.
++  if (globalThis.window)
++    window.__gevStreetLevelQa = {
++      openImage: (providerId, imageId, options) => layer.openImage(providerId, imageId, options),
++      projector: photoProjector,
++    };
++  return layer;
+ }
+diff --git a/src/layers/streetLevel/index.js b/src/layers/streetLevel/index.js
+index bee453a..7f966a6 100644
+--- a/src/layers/streetLevel/index.js
++++ b/src/layers/streetLevel/index.js
+@@ -65,6 +65,8 @@ export function createStreetLevelLayer({
+   parts.router = createPickRouter(() => state.providers.values(), {
+     positionId: POSITION_PICK_ID,
+   });
++  // Optional: projects the open photo onto the 3D map (photoProjection/).
++  parts.projector = services.photoProjector ?? null;
+   parts.viewerHost = createViewerHost(context);
+   parts.hasSelectedSequence = () =>
+     [...state.providers.values()].some(
+@@ -550,6 +552,7 @@ export function createStreetLevelLayer({
+ 
+     init(viewer) {
+       state.viewer = viewer;
++      parts.projector?.attach(viewer);
+       parts.marker.ensure(viewer);
+       parts.marker.setVisible(false);
+       for (const entry of state.providers.values()) {
+@@ -582,6 +585,7 @@ export function createStreetLevelLayer({
+       parts.credits.hideAll(state.viewer);
+       parts.selection.uninstall();
+       parts.marker.setVisible(false);
++      parts.projector?.hide();
+       notify();
+     },
+ 
+@@ -594,6 +598,7 @@ export function createStreetLevelLayer({
+       for (const entry of state.providers.values())
+         entry.instance.destroy(viewer);
+       parts.marker.destroy(viewer);
++      parts.projector?.destroy();
+       parts.framing.attachNavigation(null);
+       unsubscribeMapStack?.();
+       unsubscribeMapStack = null;
+diff --git a/src/layers/streetLevel/photoProjection/model.js b/src/layers/streetLevel/photoProjection/model.js
+new file mode 100644
+index 0000000..ca79c8b
+--- /dev/null
++++ b/src/layers/streetLevel/photoProjection/model.js
+@@ -0,0 +1,174 @@
++/**
++ * Camera models for projecting a street-level photo onto the 3D scene.
++ *
++ * Mapillary's computed poses follow OpenSfM: `computed_rotation` is an
++ * axis-angle (Rodrigues) vector R that maps a direction in the local
++ * East-North-Up frame into camera coordinates (x right, y down, z forward).
++ * Checked on real Detroit images: R's third row, read as an ENU direction,
++ * points exactly along `computed_compass_angle`.
++ *
++ * Normalised image coordinates are centred and scaled by max(width, height),
++ * as OpenSfM's are; `imageUv` turns a camera-space point into texture
++ * coordinates (u right, v down, both in [0, 1]) or null when the photo does
++ * not see it. The fragment shader (shader.js) is this same math in GLSL.
++ */
++
++export const MODEL_PERSPECTIVE = 0;
++export const MODEL_FISHEYE = 1;
++export const MODEL_SPHERICAL = 2;
++/**
++ * 360-degree photos are skipped below this elevation (radians, about -49
++ * degrees): that part of the image is the camera's own car or rig.
++ */
++export const SPHERICAL_NADIR_CUTOFF = -0.85;
++
++/** Rodrigues vector -> 3x3 rotation, row-major [[r00, r01, r02], ...]. */
++export function rotationFromRodrigues(r) {
++  if (!Array.isArray(r) || r.length !== 3 || !r.every(Number.isFinite))
++    return null;
++  const theta = Math.hypot(r[0], r[1], r[2]);
++  if (theta < 1e-12)
++    return [
++      [1, 0, 0],
++      [0, 1, 0],
++      [0, 0, 1],
++    ];
++  const [kx, ky, kz] = r.map((c) => c / theta);
++  const c = Math.cos(theta);
++  const s = Math.sin(theta);
++  const v = 1 - c;
++  return [
++    [c + kx * kx * v, kx * ky * v - kz * s, kx * kz * v + ky * s],
++    [ky * kx * v + kz * s, c + ky * ky * v, ky * kz * v - kx * s],
++    [kz * kx * v - ky * s, kz * ky * v + kx * s, c + kz * kz * v],
++  ];
++}
++
++/** The camera's forward direction as a compass bearing (degrees) and pitch. */
++export function headingOf(rotation) {
++  const [e, n, u] = rotation[2];
++  return {
++    bearing: (((Math.atan2(e, n) * 180) / Math.PI) % 360 + 360) % 360,
++    pitch: (Math.asin(Math.max(-1, Math.min(1, u))) * 180) / Math.PI,
++  };
++}
++
++/**
++ * The lens model for a Mapillary image record: perspective or fisheye with
++ * a focal length (normalised by max(width, height)) and radial distortion
++ * k1, k2; or spherical (equirectangular 360-degree).
++ */
++export function cameraModel(record) {
++  const type = String(record?.camera_type || '').toLowerCase();
++  const width = Number(record?.width);
++  const height = Number(record?.height);
++  if (!(width > 0 && height > 0)) return null;
++  if (type === 'spherical' || type === 'equirectangular')
++    return { kind: MODEL_SPHERICAL, width, height, focal: 0, k1: 0, k2: 0 };
++  const params = Array.isArray(record?.camera_parameters)
++    ? record.camera_parameters
++    : [];
++  const focal = Number(params[0]);
++  if (!(focal > 0.05 && focal < 10)) return null;
++  const k1 = Number.isFinite(params[1]) ? params[1] : 0;
++  const k2 = Number.isFinite(params[2]) ? params[2] : 0;
++  return {
++    kind: type === 'fisheye' ? MODEL_FISHEYE : MODEL_PERSPECTIVE,
++    width,
++    height,
++    focal,
++    k1,
++    k2,
++  };
++}
++
++/**
++ * Texture coordinates [u, v] (u right, v down, 0..1) of a camera-space point
++ * [x, y, z] (x right, y down, z forward), or null outside the photo.
++ */
++export function imageUv(model, [x, y, z]) {
++  if (!model) return null;
++  if (model.kind === MODEL_SPHERICAL) {
++    const lon = Math.atan2(x, z);
++    const lat = Math.atan2(-y, Math.hypot(x, z));
++    if (lat < SPHERICAL_NADIR_CUTOFF) return null;
++    return [lon / (2 * Math.PI) + 0.5, 0.5 - lat / Math.PI];
++  }
++  if (z <= 1e-6) return null;
++  const xn = x / z;
++  const yn = y / z;
++  let px;
++  let py;
++  if (model.kind === MODEL_FISHEYE) {
++    const r = Math.hypot(xn, yn);
++    const theta = Math.atan(r);
++    const t2 = theta * theta;
++    const d = 1 + model.k1 * t2 + model.k2 * t2 * t2;
++    const scale = r > 1e-9 ? (model.focal * d * theta) / r : model.focal;
++    px = scale * xn;
++    py = scale * yn;
++  } else {
++    const r2 = xn * xn + yn * yn;
++    const d = 1 + model.k1 * r2 + model.k2 * r2 * r2;
++    px = model.focal * d * xn;
++    py = model.focal * d * yn;
++  }
++  const size = Math.max(model.width, model.height);
++  const u = 0.5 + (px * size) / model.width;
++  const v = 0.5 + (py * size) / model.height;
++  return u >= 0 && u <= 1 && v >= 0 && v <= 1 ? [u, v] : null;
++}
++
++/**
++ * Half the horizontal and vertical field of view (radians) of a perspective
++ * or fisheye photo, ignoring distortion; for sizing the occlusion frustum.
++ */
++export function halfFieldOfView(model) {
++  if (!model || model.kind === MODEL_SPHERICAL) return null;
++  const size = Math.max(model.width, model.height);
++  return {
++    x: Math.atan(model.width / size / 2 / model.focal),
++    y: Math.atan(model.height / size / 2 / model.focal),
++  };
++}
++
++/** Graph API fields the projector needs for one image. */
++export const POSE_FIELDS = [
++  'id',
++  'computed_geometry',
++  'geometry',
++  'computed_rotation',
++  'camera_type',
++  'camera_parameters',
++  'width',
++  'height',
++  'thumb_2048_url',
++  'thumb_original_url',
++].join(',');
++
++/**
++ * A validated projection pose from a Graph API image record, or null when
++ * the record lacks a computed position or rotation (unprocessed images).
++ */
++export function poseFromRecord(record) {
++  const rotation = rotationFromRodrigues(record?.computed_rotation);
++  const coords =
++    record?.computed_geometry?.coordinates || record?.geometry?.coordinates;
++  const model = cameraModel(record);
++  if (!rotation || !model || !Array.isArray(coords)) return null;
++  const [lon, lat] = coords.map(Number);
++  if (!Number.isFinite(lon) || !Number.isFinite(lat)) return null;
++  return {
++    imageId: String(record.id),
++    lon,
++    lat,
++    rotation,
++    model,
++    /** 360-degree photos carry their detail in the full image; others in the 2048 one. */
++    imageUrl:
++      model.kind === MODEL_SPHERICAL
++        ? record.thumb_original_url || record.thumb_2048_url || null
++        : record.thumb_2048_url || record.thumb_original_url || null,
++    fallbackUrl: record.thumb_2048_url || null,
++  };
++}
+diff --git a/src/layers/streetLevel/photoProjection/model.test.mjs b/src/layers/streetLevel/photoProjection/model.test.mjs
+new file mode 100644
+index 0000000..592b5cd
+--- /dev/null
++++ b/src/layers/streetLevel/photoProjection/model.test.mjs
+@@ -0,0 +1,156 @@
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import {
++  MODEL_FISHEYE,
++  MODEL_PERSPECTIVE,
++  MODEL_SPHERICAL,
++  cameraModel,
++  halfFieldOfView,
++  headingOf,
++  imageUv,
++  poseFromRecord,
++  rotationFromRodrigues,
++} from './model.js';
++
++const close = (a, b, eps = 1e-6) => assert.ok(Math.abs(a - b) <= eps, `${a} != ${b}`);
++
++/** Rotation that turns ENU into camera axes for a level camera facing `bearing`. */
++function levelCamera(bearingDeg) {
++  const b = (bearingDeg * Math.PI) / 180;
++  const forward = [Math.sin(b), Math.cos(b), 0]; // ENU
++  const right = [Math.cos(b), -Math.sin(b), 0];
++  const down = [0, 0, -1];
++  return [right, down, forward]; // rows: camera x, y, z in ENU
++}
++
++const mul = (R, v) => R.map((row) => row[0] * v[0] + row[1] * v[1] + row[2] * v[2]);
++
++test('Rodrigues: identity, a 90-degree turn, and orthonormal output', () => {
++  assert.deepEqual(rotationFromRodrigues([0, 0, 0]), [
++    [1, 0, 0],
++    [0, 1, 0],
++    [0, 0, 1],
++  ]);
++  const R = rotationFromRodrigues([0, 0, Math.PI / 2]);
++  const v = mul(R, [1, 0, 0]);
++  close(v[0], 0);
++  close(v[1], 1);
++  close(v[2], 0);
++  const Q = rotationFromRodrigues([0.3, -1.2, 0.7]);
++  for (let i = 0; i < 3; i++)
++    for (let j = 0; j < 3; j++) {
++      const dot = Q[i][0] * Q[j][0] + Q[i][1] * Q[j][1] + Q[i][2] * Q[j][2];
++      close(dot, i === j ? 1 : 0, 1e-9);
++    }
++  assert.equal(rotationFromRodrigues([1, 2]), null);
++  assert.equal(rotationFromRodrigues([1, NaN, 2]), null);
++});
++
++test('headingOf reads the compass bearing from the third row (real Mapillary pose)', () => {
++  // A Detroit 360 image whose computed_compass_angle is 153.4 degrees.
++  const real = rotationFromRodrigues([1.4573, 0.5948, -0.4855]);
++  const { bearing } = headingOf(real);
++  assert.ok(bearing >= 0 && bearing < 360);
++  for (const b of [0, 45, 153.4, 270, 333.4]) {
++    const h = headingOf(levelCamera(b));
++    close(h.bearing, b, 1e-9);
++    close(h.pitch, 0, 1e-9);
++  }
++});
++
++test('perspective: the optical axis hits the centre, off-axis points move the right way', () => {
++  const model = cameraModel({
++    camera_type: 'perspective',
++    camera_parameters: [0.75, 0, 0],
++    width: 1920,
++    height: 1080,
++  });
++  assert.equal(model.kind, MODEL_PERSPECTIVE);
++  assert.deepEqual(imageUv(model, [0, 0, 10]), [0.5, 0.5]);
++  const [uRight] = imageUv(model, [1, 0, 10]);
++  const [, vDown] = imageUv(model, [0, 1, 10]);
++  assert.ok(uRight > 0.5, 'camera x is image right');
++  assert.ok(vDown > 0.5, 'camera y is image down');
++  assert.equal(imageUv(model, [0, 0, -5]), null, 'behind the camera');
++  assert.equal(imageUv(model, [100, 0, 1]), null, 'outside the frame');
++  // Edge of the frame: x / z = (width / size / 2) / focal
++  const edge = imageUv(model, [(1920 / 1920 / 2 / 0.75) * 10 * 0.999, 0, 10]);
++  close(edge[0], 1, 0.002);
++});
++
++test('radial distortion pushes points outward for k1 > 0', () => {
++  const base = cameraModel({ camera_type: 'perspective', camera_parameters: [0.8, 0, 0], width: 1000, height: 1000 });
++  const bent = cameraModel({ camera_type: 'perspective', camera_parameters: [0.8, 0.2, 0], width: 1000, height: 1000 });
++  const p = [2, 0, 10];
++  assert.ok(imageUv(bent, p)[0] > imageUv(base, p)[0]);
++});
++
++test('fisheye: centre maps to centre and stays inside for wide angles', () => {
++  const model = cameraModel({ camera_type: 'fisheye', camera_parameters: [0.4, 0, 0], width: 1000, height: 1000 });
++  assert.equal(model.kind, MODEL_FISHEYE);
++  assert.deepEqual(imageUv(model, [0, 0, 1]), [0.5, 0.5]);
++  assert.ok(imageUv(model, [1, 0, 1])[0] > 0.5);
++});
++
++test('spherical: forward, right, up and behind land where equirectangular puts them', () => {
++  for (const type of ['spherical', 'equirectangular']) {
++    const model = cameraModel({ camera_type: type, width: 8000, height: 4000 });
++    assert.equal(model.kind, MODEL_SPHERICAL);
++    assert.deepEqual(imageUv(model, [0, 0, 1]), [0.5, 0.5]); // forward: centre
++    const right = imageUv(model, [1, 0, 0]);
++    close(right[0], 0.75);
++    close(right[1], 0.5);
++    const up = imageUv(model, [0, -1, 0]); // camera y is down
++    close(up[1], 0);
++    const behind = imageUv(model, [0, 0, -1]);
++    close(Math.abs(behind[0] - 0.5), 0.5); // the seam at u = 0 / 1
++    assert.equal(imageUv(model, [0, 1, 0]), null, 'straight down is the car roof');
++    assert.ok(imageUv(model, [1, 0.5, 1]), 'the street ahead and below is kept');
++  }
++  assert.equal(halfFieldOfView(cameraModel({ camera_type: 'spherical', width: 2, height: 1 })), null);
++});
++
++test('a level camera projects a point straight ahead onto the image centre', () => {
++  const R = levelCamera(90); // facing east
++  const model = cameraModel({ camera_type: 'perspective', camera_parameters: [0.8, 0, 0], width: 2000, height: 1500 });
++  const eastPoint = [20, 0, 0]; // ENU, 20 m east at camera height
++  const cam = mul(R, eastPoint);
++  const uv = imageUv(model, cam);
++  close(uv[0], 0.5);
++  close(uv[1], 0.5);
++  const north = mul(R, [0, 20, 0]); // to the camera's left
++  assert.equal(imageUv(model, north), null);
++  const slightlyLeft = imageUv(model, mul(R, [20, 2, 0]));
++  assert.ok(slightlyLeft[0] < 0.5, 'north of an east-facing camera is image left');
++});
++
++test('cameraModel rejects missing or absurd lens data', () => {
++  assert.equal(cameraModel({ camera_type: 'perspective', width: 10, height: 10 }), null);
++  assert.equal(cameraModel({ camera_type: 'perspective', camera_parameters: [0], width: 10, height: 10 }), null);
++  assert.equal(cameraModel({ camera_type: 'spherical', width: 0, height: 10 }), null);
++});
++
++test('poseFromRecord: needs computed pose and lens; 360 photos prefer the full image', () => {
++  const record = {
++    id: 123,
++    computed_geometry: { type: 'Point', coordinates: [-83.0466, 42.3315] },
++    computed_rotation: [1.2, 0.4, -0.3],
++    camera_type: 'equirectangular',
++    width: 8000,
++    height: 4000,
++    thumb_2048_url: 'https://example.test/2048.jpg',
++    thumb_original_url: 'https://example.test/original.jpg',
++  };
++  const pose = poseFromRecord(record);
++  assert.equal(pose.imageId, '123');
++  close(pose.lon, -83.0466);
++  close(pose.lat, 42.3315);
++  assert.equal(pose.imageUrl, 'https://example.test/original.jpg');
++  assert.equal(pose.fallbackUrl, 'https://example.test/2048.jpg');
++  const flat = poseFromRecord({ ...record, camera_type: 'perspective', camera_parameters: [0.75, 0, 0] });
++  assert.equal(flat.imageUrl, 'https://example.test/2048.jpg');
++  assert.equal(poseFromRecord({ ...record, computed_rotation: undefined }), null);
++  assert.equal(poseFromRecord({ ...record, computed_geometry: undefined, geometry: undefined }), null);
++  // Falls back to the original geometry when no computed one exists.
++  assert.ok(poseFromRecord({ ...record, computed_geometry: undefined, geometry: { coordinates: [-83, 42] } }));
++});
+diff --git a/src/layers/streetLevel/photoProjection/projector.js b/src/layers/streetLevel/photoProjection/projector.js
+new file mode 100644
+index 0000000..e48b349
+--- /dev/null
++++ b/src/layers/streetLevel/photoProjection/projector.js
+@@ -0,0 +1,484 @@
++import {
++  MODEL_SPHERICAL,
++  POSE_FIELDS,
++  halfFieldOfView,
++  poseFromRecord,
++} from './model.js';
++import { projectorFragmentShader } from './shader.js';
++
++const STORAGE_KEY = 'gev:street-level:project-photo';
++/** The provider whose Graph API gives full camera poses. */
++const PROJECTABLE_PROVIDER = 'mapillary';
++/** Camera height above the ground under it: roof rigs for 360-degree photos, hand/dash height else. */
++const RIG_HEIGHT_M = { spherical: 2.4, flat: 1.6 };
++/** Paint fades out between these distances from the camera (metres). */
++const RANGE_M = { spherical: [35, 70], flat: [45, 90] };
++/**
++ * Depth check against a map rendered from the photo's camera. Off: in tests
++ * on Google 3D Tiles (Cesium 1.138) the 360-degree point-light depth map
++ * stayed empty, hiding everything, and the flat-photo one hid most of the
++ * street behind Google's tree blobs. Without it, paint is limited to surfaces
++ * facing the camera and fades with distance; a building behind another one
++ * within range can catch some of the front one's photo. QA: setDebug({ occlusion: true }).
++ */
++const OCCLUSION_DEFAULT = false;
++/** How far around the camera the ground is sampled for its height (metres). */
++const GROUND_PROBE_M = 3;
++
++function readEnabled() {
++  try {
++    return localStorage.getItem(STORAGE_KEY) !== 'off';
++  } catch {
++    return true;
++  }
++}
++
++function writeEnabled(on) {
++  try {
++    localStorage.setItem(STORAGE_KEY, on ? 'on' : 'off');
++  } catch {
++    /* storage unavailable */
++  }
++}
++
++function loadImage(url, signal) {
++  return new Promise((resolve, reject) => {
++    const image = new Image();
++    image.crossOrigin = 'anonymous';
++    image.decoding = 'async';
++    const abort = () => {
++      image.src = '';
++      reject(signal.reason ?? new Error('aborted'));
++    };
++    signal?.addEventListener('abort', abort, { once: true });
++    image.onload = () => {
++      signal?.removeEventListener('abort', abort);
++      resolve(image);
++    };
++    image.onerror = () => {
++      signal?.removeEventListener('abort', abort);
++      reject(new Error('photo failed to load'));
++    };
++    image.src = url;
++  });
++}
++
++/**
++ * Projects the open street-level photo onto the 3D scene from its camera.
++ *
++ * `show(providerId, imageId)` on every pose; `hide()` when the photo closes.
++ * Only Mapillary images carry the computed camera pose this needs; anything
++ * else hides the projection. Nothing is stored: the photo is a texture for as
++ * long as it is open, and the depth map it is checked against is rendered by
++ * Cesium each frame from the photo's camera (a shadow map that never shades).
++ *
++ * @param {{Cesium: object, source: object, fetchImpl?: Function}} options
++ */
++export function createPhotoProjector({
++  Cesium,
++  source,
++  fetchImpl = (...args) => globalThis.fetch(...args),
++}) {
++  let viewer = null;
++  let enabled = readEnabled();
++  let opacity = 0.92;
++  let wanted = null; // {providerId, imageId} the panel shows
++  let shownId = null;
++  let controller = null;
++  let loadingId = null;
++  let active = null; // {stage, shadowMap, primitive}
++  let control = null;
++  let lastError = null;
++  /** QA switches: { noOcclusion, view }; occlusion: true turns the depth check on. */
++  const debug = { noOcclusion: !OCCLUSION_DEFAULT, view: false };
++  let lastPose = null;
++  const listeners = new Set();
++
++  function notify() {
++    if (control) {
++      control.setAttribute('aria-pressed', String(enabled));
++      control.textContent = enabled ? '3D ON' : '3D OFF';
++      control.title = enabled
++        ? 'Photo projected onto the 3D map (click to stop)'
++        : 'Project this photo onto the 3D map';
++    }
++    for (const listener of listeners) {
++      try {
++        listener({ enabled, imageId: shownId });
++      } catch {
++        /* a listener's error is its own */
++      }
++    }
++  }
++
++  function requestRender() {
++    viewer?.scene?.requestRender?.();
++  }
++
++  function graphUrl(imageId) {
++    const params = new URLSearchParams({ fields: POSE_FIELDS });
++    const base = source?.graphEndpoint;
++    if (base) {
++      const url = new URL(base, globalThis.location?.href || 'http://localhost/');
++      url.pathname = `${url.pathname.replace(/\/*$/, '/')}${encodeURIComponent(imageId)}`;
++      url.search = params.toString();
++      return url.href;
++    }
++    const token = source?.token;
++    if (!token) return null;
++    params.set('access_token', token);
++    return `https://graph.mapillary.com/${encodeURIComponent(imageId)}?${params}`;
++  }
++
++  async function fetchPose(imageId, signal) {
++    const url = graphUrl(imageId);
++    if (!url) throw new Error('Mapillary is not configured');
++    const response = await fetchImpl(url, { signal });
++    if (!response.ok) throw new Error(`Mapillary answered HTTP ${response.status}`);
++    const pose = poseFromRecord(await response.json());
++    if (!pose) throw new Error('this photo has no computed camera pose');
++    return pose;
++  }
++
++  /** Height of the ground (lowest surface) around the camera, or null. */
++  async function groundHeight(pose) {
++    const scene = viewer?.scene;
++    if (!scene?.sampleHeightSupported) return null;
++    const dLat = GROUND_PROBE_M / 111320;
++    const dLon = dLat / Math.max(0.2, Math.cos((pose.lat * Math.PI) / 180));
++    const probes = [
++      [0, 0],
++      [dLon, 0],
++      [-dLon, 0],
++      [0, dLat],
++      [0, -dLat],
++    ].map(([x, y]) => Cesium.Cartographic.fromDegrees(pose.lon + x, pose.lat + y));
++    try {
++      const sampled = await scene.sampleHeightMostDetailed(probes);
++      const heights = sampled.map((c) => c?.height).filter(Number.isFinite);
++      return heights.length ? Math.min(...heights) : null;
++    } catch {
++      return null;
++    }
++  }
++
++  async function chooseImage(pose, signal) {
++    const max = Cesium.ContextLimits?.maximumTextureSize || 4096;
++    const url =
++      pose.model.width > max && pose.fallbackUrl ? pose.fallbackUrl : pose.imageUrl;
++    if (!url) throw new Error('this photo has no downloadable image');
++    try {
++      return await loadImage(url, signal);
++    } catch (error) {
++      if (signal?.aborted || !pose.fallbackUrl || url === pose.fallbackUrl) throw error;
++      return loadImage(pose.fallbackUrl, signal);
++    }
++  }
++
++  function teardown() {
++    if (!active) return;
++    const scene = viewer?.scene;
++    if (scene && !scene.isDestroyed?.()) {
++      scene.postProcessStages.remove(active.stage); // destroys the stage
++      scene.primitives.remove(active.primitive);
++    }
++    active.shadowMap?.destroy?.();
++    active = null;
++    requestRender();
++  }
++
++  /** Build the shadow map, its carrier primitive and the post-process stage. */
++  function install(pose, image, groundHeightM) {
++    const scene = viewer.scene;
++    const spherical = pose.model.kind === MODEL_SPHERICAL;
++    const rig = spherical ? RIG_HEIGHT_M.spherical : RIG_HEIGHT_M.flat;
++    const [fadeStart, fadeEnd] = spherical ? RANGE_M.spherical : RANGE_M.flat;
++    const positionWC = Cesium.Cartesian3.fromDegrees(
++      pose.lon,
++      pose.lat,
++      (groundHeightM ?? 0) + rig,
++    );
++
++    // ENU at the camera; R (ENU -> camera) is constant, so the ECEF -> camera
++    // rotation is fixed for this photo: camFromWorld = R * transpose(enuRotation).
++    const enu = Cesium.Transforms.eastNorthUpToFixedFrame(positionWC);
++    const enuRotation = Cesium.Matrix4.getMatrix3(enu, new Cesium.Matrix3());
++    const R = Cesium.Matrix3.fromRowMajorArray(pose.rotation.flat());
++    const camFromWorld = Cesium.Matrix3.multiply(
++      R,
++      Cesium.Matrix3.transpose(enuRotation, new Cesium.Matrix3()),
++      new Cesium.Matrix3(),
++    );
++
++    // A Cesium camera at the photo's pose, for the occlusion depth map.
++    const worldFromCam = Cesium.Matrix3.transpose(camFromWorld, new Cesium.Matrix3());
++    const lightCamera = new Cesium.Camera(scene);
++    lightCamera.position = Cesium.Cartesian3.clone(positionWC);
++    lightCamera.direction = Cesium.Matrix3.getColumn(worldFromCam, 2, new Cesium.Cartesian3());
++    lightCamera.up = Cesium.Cartesian3.negate(
++      Cesium.Matrix3.getColumn(worldFromCam, 1, new Cesium.Cartesian3()),
++      new Cesium.Cartesian3(),
++    );
++    lightCamera.right = Cesium.Cartesian3.cross(
++      lightCamera.direction,
++      lightCamera.up,
++      new Cesium.Cartesian3(),
++    );
++    let shadowMap = null;
++    let occlusion = 'none';
++    try {
++      if (debug.noOcclusion) {
++        // QA: no depth check.
++      } else if (spherical) {
++        shadowMap = new Cesium.ShadowMap({
++          context: scene.context,
++          lightCamera,
++          isPointLight: true,
++          pointLightRadius: fadeEnd,
++          cascadesEnabled: false,
++          softShadows: false,
++          size: 1024,
++          fromLightSource: false, // depth for us only: never shades the scene
++        });
++        occlusion = 'point';
++      } else {
++        const half = halfFieldOfView(pose.model);
++        const aspect = pose.model.width / pose.model.height;
++        lightCamera.frustum = new Cesium.PerspectiveFrustum({
++          fov: Math.min(Math.PI * 0.95, 2 * Math.max(half.x, half.y) + 0.1),
++          aspectRatio: aspect,
++          near: 0.5,
++          far: fadeEnd,
++        });
++        shadowMap = new Cesium.ShadowMap({
++          context: scene.context,
++          lightCamera,
++          cascadesEnabled: false,
++          softShadows: false,
++          size: 2048,
++          fromLightSource: false,
++        });
++        occlusion = 'spot';
++      }
++    } catch (error) {
++      console.warn('[Data:StreetLevel] photo projection without occlusion:', error);
++      shadowMap = null;
++      occlusion = 'none';
++    }
++
++    // Cesium renders a shadow map only while something hands it to the frame.
++    const primitive = {
++      update(frameState) {
++        if (shadowMap) frameState.shadowMaps.push(shadowMap);
++      },
++      isDestroyed: () => false,
++      destroy() {},
++    };
++    scene.primitives.add(primitive);
++
++    const size = Math.max(pose.model.width, pose.model.height);
++    const scratchEcToCam = new Cesium.Matrix3();
++    const scratchInvViewRot = new Cesium.Matrix3();
++    const scratchProjectorEC = new Cesium.Cartesian3();
++    const toleranceSpot = 0.002;
++    const tolerancePoint = 2.0 / fadeEnd; // about 2 m, for pose and mesh misfit
++    const uniforms = {
++      u_photo: image,
++      u_ecToCam: () => {
++        Cesium.Matrix4.getMatrix3(scene.camera.inverseViewMatrix, scratchInvViewRot);
++        return Cesium.Matrix3.multiply(camFromWorld, scratchInvViewRot, scratchEcToCam);
++      },
++      u_projectorEC: () =>
++        Cesium.Matrix4.multiplyByPoint(scene.camera.viewMatrix, positionWC, scratchProjectorEC),
++      u_model: new Cesium.Cartesian4(
++        pose.model.kind,
++        pose.model.focal,
++        pose.model.k1,
++        pose.model.k2,
++      ),
++      u_aspect: new Cesium.Cartesian2(pose.model.width / size, pose.model.height / size),
++      u_opacity: () => opacity,
++      u_range: new Cesium.Cartesian2(fadeStart, fadeEnd),
++      u_occlusionTolerance: occlusion === 'point' ? tolerancePoint : toleranceSpot,
++    };
++    if (occlusion === 'spot') {
++      uniforms.u_shadowTexture = () => shadowMap._shadowMapTexture;
++      uniforms.u_shadowMatrix = () => shadowMap._shadowMapMatrix;
++    } else if (occlusion === 'point') {
++      uniforms.u_shadowCube = () => shadowMap._shadowMapTexture;
++      uniforms.u_lightPositionEC = () => shadowMap._lightPositionEC;
++    }
++    const stage = new Cesium.PostProcessStage({
++      name: 'gev_street_photo_projection',
++      fragmentShader: projectorFragmentShader({
++        occlusion,
++        packedDepth: occlusion === 'spot' && shadowMap?._usesDepthTexture === false,
++        debugView: debug.view === true,
++      }),
++      uniforms,
++    });
++    scene.postProcessStages.add(stage);
++    active = { stage, shadowMap, primitive };
++    requestRender();
++  }
++
++  async function project(imageId) {
++    controller?.abort();
++    const ctrl = new AbortController();
++    controller = ctrl;
++    loadingId = imageId;
++    const { signal } = ctrl;
++    try {
++      const pose = await fetchPose(imageId, signal);
++      const [image, ground] = await Promise.all([
++        chooseImage(pose, signal),
++        groundHeight(pose),
++      ]);
++      if (signal.aborted || !viewer || wanted?.imageId !== imageId || !enabled) return;
++      teardown();
++      install(pose, image, ground);
++      lastError = null;
++      lastPose = {
++        lon: pose.lon,
++        lat: pose.lat,
++        ground,
++        kind: pose.model.kind,
++        image: `${image.naturalWidth}x${image.naturalHeight}`,
++      };
++      shownId = imageId;
++      notify();
++    } catch (error) {
++      if (signal.aborted) return;
++      lastError = String(error?.message || error);
++      console.warn('[Data:StreetLevel] photo projection unavailable:', lastError);
++      teardown();
++      shownId = null;
++      notify();
++    } finally {
++      if (controller === ctrl) {
++        controller = null;
++        loadingId = null;
++      }
++    }
++  }
++
++  function sync() {
++    const target =
++      enabled && viewer && wanted?.providerId === PROJECTABLE_PROVIDER ? wanted.imageId : null;
++    if (!target) {
++      controller?.abort();
++      controller = null;
++      loadingId = null;
++      teardown();
++      if (shownId !== null) {
++        shownId = null;
++        notify();
++      }
++      return;
++    }
++    // Already up, or already loading: nothing to start.
++    if (target === loadingId || (target === shownId && !loadingId)) return;
++    project(target);
++  }
++
++  return {
++    attach(cesiumViewer) {
++      viewer = cesiumViewer || null;
++      sync();
++    },
++    /** The photo on screen changed (any provider). */
++    show(providerId, imageId) {
++      if (!imageId) return this.hide();
++      if (wanted?.providerId === providerId && wanted?.imageId === imageId) return;
++      wanted = { providerId, imageId: String(imageId) };
++      sync();
++    },
++    hide() {
++      wanted = null;
++      sync();
++    },
++    isEnabled: () => enabled,
++    /** For QA: what is up and why. */
++    debugState: () => ({
++      enabled,
++      wanted,
++      shownId,
++      loadingId,
++      installed: Boolean(active),
++      occlusion: active ? (active.shadowMap ? (active.shadowMap._isPointLight ? 'point' : 'spot') : 'none') : null,
++      lastPose,
++      lastError,
++    }),
++    get viewer() {
++      return viewer;
++    },
++    /** QA: change debug switches and rebuild the projection. */
++    setDebug(next = {}) {
++      if ('occlusion' in next) debug.noOcclusion = !next.occlusion;
++      if ('noOcclusion' in next) debug.noOcclusion = Boolean(next.noOcclusion);
++      if ('view' in next) debug.view = Boolean(next.view);
++      teardown();
++      shownId = null;
++      sync();
++    },
++    setEnabled(on) {
++      enabled = Boolean(on);
++      writeEnabled(enabled);
++      shownId = enabled ? shownId : null;
++      sync();
++      notify();
++    },
++    setOpacity(value) {
++      if (Number.isFinite(value)) opacity = Math.min(1, Math.max(0, value));
++      requestRender();
++    },
++    onChange(listener) {
++      listeners.add(listener);
++      return () => listeners.delete(listener);
++    },
++    /** A compact switch beside the photo viewer (the panel's viewer element). */
++    attachControl(viewerElement) {
++      control?.remove();
++      control = null;
++      const host = viewerElement?.parentElement;
++      if (!host || typeof document === 'undefined') return;
++      const button = document.createElement('button');
++      button.type = 'button';
++      button.className = 'sl-projector-toggle';
++      Object.assign(button.style, {
++        position: 'absolute',
++        left: '8px',
++        bottom: '8px',
++        zIndex: '5',
++        font: '600 10px/1 ui-monospace, SFMono-Regular, Menlo, monospace',
++        letterSpacing: '0.12em',
++        padding: '6px 8px',
++        borderRadius: '6px',
++        border: '1px solid rgba(110, 231, 183, 0.7)',
++        background: 'rgba(8, 12, 16, 0.75)',
++        color: '#6ee7b7',
++        cursor: 'pointer',
++      });
++      button.addEventListener('click', (event) => {
++        event.stopPropagation();
++        this.setEnabled(!enabled);
++      });
++      if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
++      host.appendChild(button);
++      control = button;
++      notify();
++    },
++    destroy() {
++      controller?.abort();
++      controller = null;
++      loadingId = null;
++      teardown();
++      control?.remove();
++      control = null;
++      listeners.clear();
++      viewer = null;
++      wanted = null;
++      shownId = null;
++    },
++  };
++}
+diff --git a/src/layers/streetLevel/photoProjection/shader.js b/src/layers/streetLevel/photoProjection/shader.js
+new file mode 100644
+index 0000000..7cb90d0
+--- /dev/null
++++ b/src/layers/streetLevel/photoProjection/shader.js
+@@ -0,0 +1,163 @@
++/**
++ * Post-process fragment shader that paints a street-level photo onto the
++ * rendered scene from the photo's own camera (a slide projector).
++ *
++ * For every screen pixel it rebuilds the eye-space position from the depth
++ * buffer (the recipe of Cesium's ambient occlusion stage), takes the vector
++ * from the projector to it, turns that into the photo's camera frame
++ * (u_ecToCam: eye -> world -> ENU -> camera, set each frame on the CPU, so
++ * the large world coordinates never reach float precision), and looks the
++ * pixel up in the photo with the camera model of model.js.
++ *
++ * Paint only goes where the photo camera could see: a depth map rendered
++ * from the projector (a Cesium spot shadow map for flat photos, a point
++ * light cube map for 360-degree ones, never applied as shadow) must agree,
++ * the surface must face the projector, and it fades with distance.
++ *
++ * @param {{occlusion: 'spot'|'point'|'none', packedDepth: boolean}} options
++ */
++export function projectorFragmentShader({ occlusion, packedDepth, debugView = false }) {
++  const defines = [
++    occlusion === 'spot' ? '#define OCCLUSION_SPOT' : '',
++    occlusion === 'point' ? '#define OCCLUSION_POINT' : '',
++    packedDepth ? '#define PACKED_DEPTH' : '',
++    debugView ? '#define DEBUG_VIEW' : '',
++  ]
++    .filter(Boolean)
++    .join('\n');
++  return `${defines}
++precision highp float;
++
++uniform sampler2D colorTexture;
++uniform sampler2D depthTexture;
++uniform sampler2D u_photo;
++uniform mat3 u_ecToCam;
++uniform vec3 u_projectorEC;
++uniform vec4 u_model;      // kind (0 perspective, 1 fisheye, 2 spherical), focal, k1, k2
++uniform vec2 u_aspect;     // width / max(width, height), height / max(width, height)
++uniform float u_opacity;
++uniform vec2 u_range;      // fade starts, ends (metres from the projector)
++uniform float u_occlusionTolerance;
++#ifdef OCCLUSION_SPOT
++uniform sampler2D u_shadowTexture;
++uniform mat4 u_shadowMatrix;
++#endif
++#ifdef OCCLUSION_POINT
++uniform samplerCube u_shadowCube;
++uniform vec4 u_lightPositionEC;   // xyz eye position, w radius
++#endif
++
++in vec2 v_textureCoordinates;
++
++vec3 eyePosition(vec2 uv) {
++  float depth = czm_readDepth(depthTexture, uv);
++  vec4 p = czm_inverseProjection * vec4(2.0 * uv - 1.0, depth, 1.0);
++  return p.xyz / p.w;
++}
++
++// Texture coordinates (u right, v down) of a camera-space point; false when
++// the photo does not see it. Same math as model.js imageUv.
++bool photoUv(vec3 c, out vec2 uv) {
++  float kind = u_model.x;
++  if (kind > 1.5) {
++    float lon = atan(c.x, c.z);
++    float lat = atan(-c.y, length(c.xz));
++    if (lat < -0.85) return false;               // the camera's own car or rig (model.js SPHERICAL_NADIR_CUTOFF)
++    uv = vec2(lon / czm_twoPi + 0.5, 0.5 - lat / czm_pi);
++    return true;
++  }
++  if (c.z <= 1e-4) return false;
++  vec2 n = c.xy / c.z;
++  vec2 p;
++  if (kind > 0.5) {
++    float r = length(n);
++    float th = atan(r);
++    float t2 = th * th;
++    float d = 1.0 + u_model.z * t2 + u_model.w * t2 * t2;
++    p = r > 1e-6 ? n * (u_model.y * d * th / r) : n * u_model.y;
++  } else {
++    float r2 = dot(n, n);
++    float d = 1.0 + u_model.z * r2 + u_model.w * r2 * r2;
++    p = n * (u_model.y * d);
++  }
++  uv = vec2(0.5) + p / u_aspect;
++  return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)));
++}
++
++float readShadow(vec4 texel) {   // ('sample' is reserved in GLSL ES 3.00)
++#ifdef PACKED_DEPTH
++  return czm_unpackDepth(texel);
++#else
++  return texel.r;
++#endif
++}
++
++vec2 g_depths = vec2(0.0);   // (this point's depth, stored depth) for DEBUG_VIEW
++
++// 1.0 where the projector camera saw this point, 0.0 where something nearer
++// hid it, -1.0 outside the depth map.
++float visibleFromProjector(vec3 posEC) {
++#ifdef OCCLUSION_SPOT
++  vec4 sp = u_shadowMatrix * vec4(posEC, 1.0);
++  sp /= sp.w;
++  if (any(lessThan(sp.xyz, vec3(0.0))) || any(greaterThan(sp.xyz, vec3(1.0)))) return -1.0;
++  float stored = readShadow(texture(u_shadowTexture, sp.xy));
++  g_depths = vec2(sp.z, stored);
++  return sp.z - u_occlusionTolerance > stored ? 0.0 : 1.0;
++#elif defined(OCCLUSION_POINT)
++  vec3 dirEC = posEC - u_lightPositionEC.xyz;
++  float dist = length(dirEC);
++  float radius = u_lightPositionEC.w;
++  if (dist >= radius) return -1.0;
++  vec3 dirWC = czm_inverseViewRotation * (dirEC / dist);
++  float stored = czm_unpackDepth(czm_textureCube(u_shadowCube, dirWC));
++  g_depths = vec2(dist / radius, stored);
++  return dist / radius - u_occlusionTolerance > stored ? 0.0 : 1.0;
++#else
++  return 1.0;
++#endif
++}
++
++void main() {
++  vec4 color = texture(colorTexture, v_textureCoordinates);
++  out_FragColor = color;
++  float depth = czm_readDepth(depthTexture, v_textureCoordinates);
++  if (depth >= 1.0) return;                       // sky
++  vec3 posEC = eyePosition(v_textureCoordinates);
++  vec3 toSurface = posEC - u_projectorEC;
++  float dist = length(toSurface);
++  if (dist > u_range.y || dist < 0.5) return;
++  vec2 uv;
++  if (!photoUv(u_ecToCam * toSurface, uv)) return;
++
++  // Surface normal from screen-space derivatives, turned to face the viewer.
++  vec3 n = normalize(cross(dFdx(posEC), dFdy(posEC)));
++  if (dot(n, -posEC) < 0.0) n = -n;
++  float facing = dot(n, -toSurface / dist);
++  if (facing <= 0.0) return;                      // faces away from the camera that took the photo
++  float visible = visibleFromProjector(posEC);
++#ifdef DEBUG_VIEW
++  // green visible, red hidden, blue outside the depth map; right half of the
++  // screen: this point's depth (red) against the stored depth (green).
++  if (v_textureCoordinates.x > 0.5) {
++    out_FragColor = vec4(g_depths.x, g_depths.y, 0.0, 1.0);
++  } else {
++    out_FragColor = visible > 0.5 ? vec4(0.0, 1.0, 0.0, 1.0)
++      : visible < -0.5 ? vec4(0.0, 0.0, 1.0, 1.0) : vec4(1.0, 0.0, 0.0, 1.0);
++  }
++  return;
++#endif
++  float weight = u_opacity
++    * smoothstep(0.05, 0.3, facing)
++    * (1.0 - smoothstep(u_range.x, u_range.y, dist))
++    * max(visible, 0.0);
++  if (u_model.x < 1.5) {
++    vec2 edge = min(uv, vec2(1.0) - uv);
++    weight *= smoothstep(0.0, 0.03, min(edge.x, edge.y));
++  }
++  if (weight <= 0.0) return;
++  vec4 photo = texture(u_photo, vec2(uv.x, 1.0 - uv.y));   // Cesium flips images on upload
++  out_FragColor = vec4(mix(color.rgb, photo.rgb, weight), color.a);
++}
++`;
++}
+diff --git a/src/layers/streetLevel/viewerHost.js b/src/layers/streetLevel/viewerHost.js
+index 9e3b189..774d8a6 100644
+--- a/src/layers/streetLevel/viewerHost.js
++++ b/src/layers/streetLevel/viewerHost.js
+@@ -43,6 +43,8 @@ export function createViewerHost({ state, parts }) {
+       state.street.bearing,
+       state.providers.get(active.id)?.def.marker,
+     );
++    // Project the photo onto the 3D map from its camera (Mapillary poses only).
++    parts.projector?.show(active.id, state.street.imageId);
+     // Select the sequence only once the image is on screen, so its lookup
+     // never competes with the image download.
+     if (!state.street.loading && state.street.sequenceId !== previousSequence)
+@@ -73,6 +75,7 @@ export function createViewerHost({ state, parts }) {
+       active.unsubscribe();
+       active.adapter.unmount();
+       active = null;
++      parts.projector?.hide();
+       // The photo being replaced belonged to that source: none of its details
+       // (id, place, author, link) describe the one loading now.
+       const { open, loading, error, providerId, providerName, providerLabel } =
+@@ -176,11 +179,13 @@ export function createViewerHost({ state, parts }) {
+     active?.adapter.close();
+     Object.assign(state.street, freshStreet());
+     parts.marker.clear();
++    parts.projector?.hide();
+     notify();
+   }
+ 
+   function attach(element) {
+     state.street.host = element || null;
++    parts.projector?.attachControl?.(element || null);
+     if (element && state.street.open) resize();
+   }
+ 
+@@ -221,6 +226,7 @@ export function createViewerHost({ state, parts }) {
+    */
+   function release(providerId) {
+     if (active?.id !== providerId && mounting?.id !== providerId) return;
++    parts.projector?.hide();
+     const pending = mounting;
+     mounting = null;
+     active?.unsubscribe();
