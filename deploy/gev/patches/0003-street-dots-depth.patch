@@ -1,0 +1,116 @@
+godseye: Street Level image dots where the photos were taken, hidden behind buildings
+
+Against gods-eye-view 083da40d. Upstream places a sequence's image cones at the raw
+camera GPS and compass (geometry, compass_angle); near University Towers that
+is a median 7 m (worst 20 m) and 8 degrees off the computed, photo-refined pose
+the sequence lines use, so dots wandered onto buildings. The cones now use
+computed_geometry / computed_compass_angle when present. They also sit 1 m above
+the ground, depth-tested and nudged 2 m toward the eye, instead of drawing
+through everything. The current-photo pin is unchanged.
+
+diff --git a/src/layers/streetLevel/providers/mapillary/index.js b/src/layers/streetLevel/providers/mapillary/index.js
+index e3e92d6..942b6be 100644
+--- a/src/layers/streetLevel/providers/mapillary/index.js
++++ b/src/layers/streetLevel/providers/mapillary/index.js
+@@ -25,13 +25,22 @@ import {
+ 
+ /** Normalize a graph image record into the shape the cones use. */
+ function normalizeSequenceImage(record) {
+-  const coordinates = record?.geometry?.coordinates;
++  // godseye: prefer Mapillary's computed position and heading (from the photos,
++  // as the sequence lines are) over the raw camera GPS and compass.
++  const computed = record?.computed_geometry?.coordinates;
++  const coordinates =
++    Array.isArray(computed) && computed.length >= 2
++      ? computed
++      : record?.geometry?.coordinates;
+   if (!Array.isArray(coordinates) || coordinates.length < 2) return null;
++  const heading = Number.isFinite(record?.computed_compass_angle)
++    ? record.computed_compass_angle
++    : record?.compass_angle;
+   return {
+     id: String(record.id),
+     lon: Number(coordinates[0]),
+     lat: Number(coordinates[1]),
+-    compassAngle: Number(record.compass_angle) || 0,
++    compassAngle: Number(heading) || 0,
+     capturedAt: Number(record.captured_at) || 0,
+     isPano: record.is_pano === true,
+   };
+diff --git a/src/layers/streetLevel/providers/mapillary/policy.js b/src/layers/streetLevel/providers/mapillary/policy.js
+index e885d37..04ddd08 100644
+--- a/src/layers/streetLevel/providers/mapillary/policy.js
++++ b/src/layers/streetLevel/providers/mapillary/policy.js
+@@ -71,8 +71,10 @@ export function mapillaryImageUrl(imageId) {
+ }
+ 
+ /** Fields requested for a sequence's images. */
++// godseye: the computed (photo-refined) position and heading too: raw camera
++// GPS can sit metres off the sequence line the tiles draw from computed ones.
+ export const SEQUENCE_IMAGE_FIELDS =
+-  'id,captured_at,compass_angle,geometry,is_pano';
++  'id,captured_at,compass_angle,computed_compass_angle,geometry,computed_geometry,is_pano';
+ 
+ /**
+  * Images asked for in a nearest-image search: the API cuts at the limit
+diff --git a/src/layers/streetLevel/sequenceCones.js b/src/layers/streetLevel/sequenceCones.js
+index b6c068d..68bbfa1 100644
+--- a/src/layers/streetLevel/sequenceCones.js
++++ b/src/layers/streetLevel/sequenceCones.js
+@@ -2,6 +2,10 @@ import * as Cesium from 'cesium';
+ import { imageConeGlyph } from './glyphs.js';
+ import { passesImageryFilter } from './filter.js';
+ import { createHorizonCull, metresBetween } from './view.js';
++
++/** Image cones sit this far above the ground and are nudged toward the eye, so the road mesh never swallows them. */
++const CONE_LIFT_M = 1.0;
++const CONE_EYE_OFFSET = new Cesium.Cartesian3(0, 0, -2);
+ import { msg } from '../../i18n/index.js';
+ 
+ /** Cones closer than this to the previous kept one are dropped. */
+@@ -114,15 +118,18 @@ export function createSequenceCones({
+       if (!passes(image, filter)) continue;
+       const billboard = collection.add({
+         id: `${pickPrefix}${image.id}`,
+-        position: Cesium.Cartesian3.fromDegrees(image.lon, image.lat),
+-        heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
++        // godseye: a metre above the ground, depth-tested, so dots on a street
++        // behind a building stay hidden instead of showing on its wall.
++        position: Cesium.Cartesian3.fromDegrees(image.lon, image.lat, CONE_LIFT_M),
++        heightReference: Cesium.HeightReference.RELATIVE_TO_GROUND,
+         image: image.isPano ? ring : cone,
+         imageId: image.isPano ? `${spriteId}:pano` : `${spriteId}:flat`,
+         width: IMAGE_CONE_SIZE_PX,
+         height: IMAGE_CONE_SIZE_PX,
+         rotation: -Cesium.Math.toRadians(image.compassAngle),
+         alignedAxis: Cesium.Cartesian3.UNIT_Z,
+-        disableDepthTestDistance: Number.POSITIVE_INFINITY,
++        disableDepthTestDistance: 0,
++        eyeOffset: CONE_EYE_OFFSET,
+         verticalOrigin: Cesium.VerticalOrigin.CENTER,
+         scaleByDistance: new Cesium.NearFarScalar(200, 1.1, 6000, 0.35),
+       });
+diff --git a/src/layers/streetLevel/sequenceCones.test.mjs b/src/layers/streetLevel/sequenceCones.test.mjs
+index 0e301cf..78f9952 100644
+--- a/src/layers/streetLevel/sequenceCones.test.mjs
++++ b/src/layers/streetLevel/sequenceCones.test.mjs
+@@ -160,7 +160,7 @@ test('clearSelection cancels the lookup and drops the highlight', async () => {
+   assert.deepEqual(drawn(), [], 'the late answer draws nothing');
+ });
+ 
+-test('cones are clamped to the ground and turned to their compass angle', async () => {
++test('cones sit just above the ground, depth-tested, turned to their compass angle', async () => {
+   const { state, source, sequences } = setup();
+   sequences.select('A');
+   source.last('A').resolve(records('A', 2));
+@@ -168,7 +168,9 @@ test('cones are clamped to the ground and turned to their compass angle', async
+   const items = state.sequence.collection.items;
+   assert.equal(items.length, 2);
+   for (const cone of items) {
+-    assert.equal(cone.heightReference, Cesium.HeightReference.CLAMP_TO_GROUND);
++    // godseye: a metre above the ground and depth-tested, so buildings hide them.
++    assert.equal(cone.heightReference, Cesium.HeightReference.RELATIVE_TO_GROUND);
++    assert.equal(cone.disableDepthTestDistance, 0);
+     assert.equal(cone.rotation, -Cesium.Math.toRadians(90));
+   }
+ });

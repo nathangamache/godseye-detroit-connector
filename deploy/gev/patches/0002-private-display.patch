@@ -1,11 +1,11 @@
-godseye: private display (no title, no ACTIVE STYLE corner, no OSM or street-imagery credits)
+godseye: private display (no title, ACTIVE STYLE corner or credits on screen)
 
-Against gods-eye-view 083da40d. Personal, unshared viewing: CC BY-SA (Mapillary,
-KartaView) and ODbL (OpenStreetMap) ask for attribution when the work is shared
-or published, so the on-screen notes are dropped; credit them in anything you
-publish. The Google Maps and Cesium ion logos stay: their terms require them
-on screen. GEV tests that check those credits fail by design with this patch.
-Delete this file to restore upstream display.
+Against gods-eye-view 083da40d. Personal test tool, never shared: the map credit bar
+(#cesium-credits: Cesium ion and Google Maps logos, OSM) and the street-imagery
+credit are not shown. The owner chose this knowing Google Maps Platform and
+Cesium ion (Community) terms ask for their logos on screen; delete this file to
+restore them. Credit CC BY-SA / ODbL sources in anything published. GEV tests
+that check those credits fail by design with this patch.
 
 diff --git a/src/data/dataCredits.js b/src/data/dataCredits.js
 index c9281fd..b3ed7fe 100644
@@ -48,19 +48,21 @@ index 25f584a..e2cc6e1 100644
      try {
        const credit = new Cesium.Credit(def.credit.html, true);
 diff --git a/src/ui/styles/overlays.css b/src/ui/styles/overlays.css
-index 85aaafa..3cbca32 100644
+index 85aaafa..1088cc2 100644
 --- a/src/ui/styles/overlays.css
 +++ b/src/ui/styles/overlays.css
-@@ -434,3 +434,12 @@
+@@ -434,3 +434,14 @@
    .frame-rate-readout {
    margin-top: 6px;
  }
 +
-+/* Private build (godseye): no title block or ACTIVE STYLE corner. The FPS
-+   readout inside the title bar still toggles with the backtick key. */
++/* Private build (godseye): no title block, ACTIVE STYLE corner or map credit
++   bar (Cesium ion / Google Maps, by the owner's choice for this personal test
++   tool). The FPS readout inside the title bar still toggles with the backtick key. */
 +#title-bar h1,
 +#title-bar .subtitle,
 +#title-bar .title-glow,
-+#style-indicator {
++#style-indicator,
++#cesium-credits {
 +  display: none !important;
 +}
