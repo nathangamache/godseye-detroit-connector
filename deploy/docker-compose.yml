@@ -236,7 +236,7 @@ services:
   cloudflared:
     <<: [*hardening, *dns]
     profiles: [tunnel]
-    image: cloudflare/cloudflared:2026.11.0@sha256:bf723075c9a1a35e785bdcac0e8420f504e8074cc65784ed03300b8219aafadc
+    image: cloudflare/cloudflared:2026.12.0@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254
     container_name: godseye-cloudflared
     user: "65532:65532"
     depends_on: [gateway]
