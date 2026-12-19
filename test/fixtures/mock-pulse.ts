@@ -19,6 +19,8 @@ export interface MockPulseOptions {
   rail?: (q: URLSearchParams) => unknown;
   /** Replaces the /v1/incidents/near body. */
   incidents?: (q: URLSearchParams) => unknown;
+  /** Bodies for any other paths (exact pathname), e.g. /v1/rail/history. */
+  routes?: Record<string, (q: URLSearchParams) => unknown>;
 }
 
 export async function startMockPulse(
@@ -38,6 +40,8 @@ export async function startMockPulse(
     };
     if (req.headers.authorization !== `Bearer ${token}`)
       return send(401, { error: { code: 'unauthorized', message: 'no' } });
+    const route = opts.routes?.[url.pathname];
+    if (route) return send(200, route(url.searchParams));
     if (url.pathname === '/v1/incidents/near' && opts.incidents)
       return send(200, opts.incidents(url.searchParams));
     if (url.pathname === '/v1/rail/activity' && opts.rail)

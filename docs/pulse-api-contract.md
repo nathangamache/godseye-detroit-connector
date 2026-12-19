@@ -86,18 +86,25 @@ nearest first. Includes incidents opened or updated within the window.
 | param | type | default | range |
 |---|---|---|---|
 | `q` | string | required | 1–200 chars; plain words, no operators required |
-| `since_minutes` | integer | 60 | 1–1440 |
+| `since_minutes` | integer | 60 | 1–527040 (366 days: the archive) |
+| `start`, `end` | ISO 8601 | — | v1.3: any archived window; no offset = local America/Detroit; a bare date is local midnight; `end` omitted = now |
 | `channel` | string | — | optional exact channel or feed id |
 | `limit` | integer | 25 | 1–100 |
+| `cursor` | string | — | v1.3: `next_cursor` of the previous page |
 
-`200 {"generated_at", "query", "results": Transcript[]}`, newest first.
+`200 {"generated_at", "query", "results": Transcript[], "window"?, "next_cursor"?}`, newest
+first. `window` {start, end, start_local, end_local, timezone} when `start`/`end`/`cursor` was
+given; `next_cursor` only when there are more.
 
 ## `GET /v1/rail/activity` (tool: `rail_activity_near`)
 
 | param | type | default | notes |
 |---|---|---|---|
 | `lat`, `lon` | number | required | |
-| `since_minutes` | integer | 30 | 1–720 |
+| `since_minutes` | integer | 30 | 1–527040 (366 days: the archive) |
+| `start`, `end` | ISO 8601 | — | v1.3: see below |
+| `limit` | integer | 100 | v1.3: 1–500, per list |
+| `cursor` | string | — | v1.3: `next_cursor` of the previous page |
 | `subdivision` | string | — | hint: the `coverage.lines[].name` from feeds/status that matched this track (any of its names or aliases), else a plain dataset name with marks and "Sub" removed, e.g. `Holly`. Pulse matches it exactly (normalised) and uses it only to order the point's subdivisions and for its note; it never adds a channel |
 | `railroad` | string | — | hint, e.g. `CN`: Pulse then checks only that railroad's voice channels. The gateway sends it only when the caller gives one (never from its own line match), and says so |
 
@@ -204,6 +211,86 @@ type Verdict = {
   verdicts from before it (which can call a window quiet across a restart its heartbeat didn't
   show, or while rtl_airband had stopped writing recordings) from a later one: run Pulse 3fec976
   or later, with its SDR containers recreated.
+
+### v1.3: past windows and paging (additive, backward compatible)
+
+`start`/`end` (ISO 8601; without an offset, local America/Detroit) pick any window Pulse's archive
+still holds (Pulse docs/archive.md: text and telemetry 365 days). An `end` in the future or within
+60 s of now is now: the live answer. An `end` before that is a **past window**: the answer carries
+`historical: true` and `window` {start, end, start_local, end_local, timezone}, and its `verdicts`
+come from the archived heartbeat history (Pulse api/history_proofs.py) under the same rules
+(a run of each covering receiver, with a start marker and the channel list, and an ingest run,
+from before the window start to its end; squelch samples recorded in it), with `receiver_state`
+describing the window, not the receiver now. The gateway therefore skips its feeds/status check
+for a past window (`VerdictCheckOptions.historical`) and keeps every other check.
+
+Each list holds at most `limit` items. When one would hold more, every list is cut at one time
+(the newest of the truncated lists' oldest kept items), so the page covers one span, and
+`next_cursor` continues it; `counts` and `verdicts` always describe the whole window. With no
+`start`/`end`/`cursor` and nothing truncated, the answer is exactly v1.2's.
+
+A Pulse older than v1.3 ignores `start`/`end` and sends no `window`: the gateway then says the
+Pulse predates the archive instead of passing off a recent answer as a past one.
+
+## `GET /v1/rail/history` (tool: `rail_history`) — v1.3
+
+| param | type | default | notes |
+|---|---|---|---|
+| `start`, `end` | ISO 8601 | — | as above; at most 31 days per call |
+| `since_minutes` | integer | 720 | when there is no `start` |
+| `lat`, `lon` | number | — | the place; or |
+| `subdivision` | string | — | a monitored subdivision (any of its names or aliases), e.g. `Plymouth Sub`; its center is the point |
+| `railroad` | string | — | as rail/activity |
+| `limit` | integer | 200 | 1–500 events per page |
+| `cursor` | string | — | `next_cursor` of the previous page |
+
+```ts
+{
+  generated_at; timezone; historical: boolean;
+  window: { start; end; start_local; end_local };
+  place: { subdivision?; railroad?; lat; lon };
+  channels: { feed_id; channel; kind: "voice" | "eot"; frequency_mhz }[];
+  counts: { transcripts; low_confidence; recordings_without_text; recordings_without_text_by_kind;
+            detector_readouts; eot_packets; eot_units; eot_status_changes; events };
+  summary: { text;                                   // counts, stops and starts, verdict states
+             stops: { unit_id; stopped_at; stopped_at_local; states; lowest_brake_pipe_psi; emergency;
+                      duration_s; moved_at? | last_heard_stopped?; began_before_window? }[];
+             starts: { unit_id; moved_at; moved_at_local; after_stop_s }[];
+             emergencies: EotStatus[]; units: { unit_id; device; first_heard; last_heard; packets; last_state }[];
+             reason_labels: ReasonLabel[] };
+  verdicts: { rail_voice: V; eot: V };               // rail/activity's for the same point and window
+  coverage: { note?; components: { component; up: { from; to; blind?; start_marker? }[];
+                                   gaps: { from; to; minutes }[]; covered_pct }[] };
+  events: (Transcript & { kind: "transcript"; ts_local; reason_label? }
+         | EotStatus
+         | { kind: "detector"; ts; ts_local; detector; milepost?; result; defects; raw_untrusted; ... })[];
+  next_cursor?;
+}
+EotStatus = { kind: "eot_status"; ts; ts_local; until; until_local; device; unit_id;
+              state: "moving" | "stopped_brakes_released" | "stopped_brakes_applied" | "emergency" | "no_air" | "unknown";
+              state_label; previous_state?; packets; duration_s;
+              brake_pipe_psi: { first; last; min; max }; emergency; after_gap?;   // > 15 min unheard before it
+              began_before_window?; first_heard? }
+```
+
+Events are oldest first. One EOT/HOT unit's packets collapse into status segments (Pulse
+rail/timeline.py); a unit already in a state when the window opens is placed at the window start
+(`began_before_window`, `first_heard`). Radio text stays `*_untrusted`.
+
+## `GET /v1/rail/eot/{unit_id}/timeline` (tool: `eot_unit_timeline`) — v1.3
+
+| param | type | default | notes |
+|---|---|---|---|
+| `start`, `end` | ISO 8601 | — | as above; any archived window |
+| `since_minutes` | integer | 1440 | when there is no `start` |
+| `detail` | `segments` \| `packets` | `segments` | status segments, or the packets themselves |
+| `limit` | integer | 200 | 1–1000 per page |
+| `cursor` | string | — | |
+
+`200 {generated_at, timezone, unit_id, detail, window, counts: {packets, segments, stops},
+summary: {text, stops}, heard_before?, heard_after?, coverage: {components}, segments | packets,
+next_cursor?}`. `coverage.components` says when the EOT receiver and the traintap ingest were
+running, so "no packets" inside a gap reads as no coverage.
 
 ## `GET /v1/feeds/status` (tool: `feeds_status`)
 

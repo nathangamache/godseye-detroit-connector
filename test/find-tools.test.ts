@@ -117,12 +117,18 @@ describe('find_tools list mode', () => {
         .find((c) => c.category === 'rail')!
         .tools.map((t) => t.name)
         .sort(),
-    ).toEqual(['crossings_near', 'nearest_rail', 'rail_activity_near']);
+    ).toEqual([
+      'crossings_near',
+      'eot_unit_timeline',
+      'nearest_rail',
+      'rail_activity_near',
+      'rail_history',
+    ]);
     for (const c of json.categories)
       for (const t of c.tools) expect(t.description.length).toBeGreaterThan(5);
     expect(json.direct_tools!.map((t) => t.name)).toEqual(['where_am_i', 'whats_happening_here']);
     expect(text).toMatch(new RegExp(`^${allowed.length} tool\\(s\\) available through run_tool`));
-    expect(text).toMatch(/Categories: rail \(3\), scanner \(5\)/);
+    expect(text).toMatch(/Categories: rail \(5\), scanner \(5\)/);
   });
 
   it('the published schema makes query optional, and list mode needs nothing else', async () => {
@@ -200,7 +206,7 @@ describe('find_tools list mode', () => {
     expect(text).toMatch(/Detroit Pulse tools \(scanner and rail radio\)/);
     // A category names only the families in it.
     const rail = await find({ category: 'rail' });
-    expect(rail.text).toMatch(/2 gateway tools \(rail\) and 1 Detroit Pulse tools/);
+    expect(rail.text).toMatch(/2 gateway tools \(rail\) and 3 Detroit Pulse tools/);
   });
 
   it('lists every key-gated tool the same way: OFF, with the key it needs', async () => {

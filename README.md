@@ -40,6 +40,7 @@ them all), GEV's keys in `deploy/secrets/gev.env` (`deploy/gev/.env.example`).
 | `nearest_rail` | gateway (rail) | nearest line (owner, every FRA/NARN name, track count) plus the nearest crossing of any kind and the nearest at-grade one, labelled | bundled FRA/NARN data (`data/rail`, `npm run rail:build`) |
 | `crossings_near` | gateway (rail) | crossings in a radius: at grade or road over/under the tracks, warning devices, trains/day, FRA vs NARN track counts | bundled FRA/NARN data |
 | `rail_activity_near` | Pulse | rail voice and EOT/HOT traffic near a point, with Pulse's verdict (quiet only on Pulse's proof) | Detroit Pulse at `PULSE_URL` (`PULSE_API_TOKEN`) with its own SDR receivers |
+| `rail_history`, `eot_unit_timeline` | Pulse | a past (or recent) time range on a rail line as one timeline (transcripts, EOT/HOT status changes, detector readouts, stops and starts, the window's verdicts and receiver history), and one EOT unit's status changes, from Pulse's long-term archive | Detroit Pulse at `PULSE_URL` (`PULSE_API_TOKEN`) with its own SDR receivers |
 | `incidents_near`, `incident_detail`, `search_transcripts`, `feeds_status` | Pulse | scanner incidents, their transcripts, transcript search, feed and receiver status | Detroit Pulse at `PULSE_URL` (`PULSE_API_TOKEN`) |
 | `dpd_calls_near` | gateway (civic) | Detroit police 911 calls near a point (official, a few hours late) | none |
 | `transit_vehicles_near` | gateway (civic) | live SMART buses and alerts near a point | `SWIFTLY_API_KEY` (listed as OFF, answering `not_configured`, without) |

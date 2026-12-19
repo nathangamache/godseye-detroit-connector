@@ -353,6 +353,12 @@ export interface VerdictCheckOptions {
    * and coverage.recordings_without_text for voice; eot_hot for EOT), to check a quiet against.
    */
   listed: number;
+  /**
+   * A past window (Pulse's `historical: true`): Pulse judged it from its archived heartbeat
+   * history, and feeds/status describes the receivers now, not then, so it is not checked
+   * against the verdict. Every other check still applies.
+   */
+  historical?: boolean;
 }
 
 /** rail_activity_near's verdict for one kind on a Pulse that sends verdicts. */
@@ -503,8 +509,8 @@ function disagreements(
         `Pulse's channel list does not show ${idList(unproven.map((c) => c.feed_id))} online and listening since before the window start`,
       );
   }
-  // The gateway's own view: feeds/status, read a few seconds apart.
-  if (opts.status && reportsCoverage(opts.status)) {
+  // The gateway's own view: feeds/status, read a few seconds apart (live windows only).
+  if (opts.status && reportsCoverage(opts.status) && !opts.historical) {
     const down: string[] = [];
     for (const c of covering) {
       const f = byId.get(c.feed_id.toLowerCase());
